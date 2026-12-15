@@ -1,0 +1,81 @@
+name: 发布 Sileo 软件源
+'on':
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  REPO_NAME: '魏来专属'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 生成 Sileo 索引
+        shell: python
+        run: |
+          import os, gzip, bz2, lzma, hashlib, html, subprocess, shutil, re
+          from email.utils import formatdate
+          from pathlib import Path
+          name = os.environ['REPO_NAME'].strip()
+          assert name and len(name.splitlines()) == 1
+          out = Path('_site')
+          out.mkdir()
+          (out / 'debs').mkdir()
+          packages, seen, archs = [], set(), set()
+          for src in sorted([*Path('.').glob('*.deb'), *Path('debs').glob('*.deb')]):
+              assert src.is_file() and not src.is_symlink()
+              meta = subprocess.check_output(['dpkg-deb','-f',str(src)]).decode().strip()
+              def field(key):
+                  return re.search('^'+key+r':[ \t]*(.+)$',meta,re.M|re.I)[1].strip()
+              key = (field('Package'),field('Version'),field('Architecture'))
+              if key in seen:
+                  raise ValueError('同包名、版本和架构重复，请检查: '+str(src))
+              seen.add(key)
+              archs.add(key[2])
+              data = src.read_bytes()
+              sha = hashlib.sha256(data).hexdigest()
+              rel = 'debs/'+sha+'.deb'
+              (out / rel).write_bytes(data)
+              meta = re.sub(r'^(?:Filename|Size|MD5sum|SHA1|SHA256|SHA512):.*(?:\n[ \t].*)*\n?', '', meta, flags=re.M|re.I).strip()
+              packages.append(meta+'\nFilename: ./'+rel+'\nSize: '+str(len(data))+'\nMD5sum: '+hashlib.md5(data).hexdigest()+'\nSHA256: '+sha+'\n\n')
+          raw = ''.join(packages).encode()
+          files = {'Packages':raw,'Packages.gz':gzip.compress(raw,mtime=0),'Packages.bz2':bz2.compress(raw),'Packages.xz':lzma.compress(raw)}
+          arches = ' '.join(sorted(archs | {'iphoneos-arm64e','iphoneos-arm64','iphoneos-arm'}))
+          release = f'Origin: {name}\nLabel: {name}\nSuite: stable\nCodename: stable\nVersion: 1.0\nArchitectures: {arches}\nComponents: main\nDescription: {name}\nDate: {formatdate(usegmt=True)}\n'
+          for fn,blob in files.items():
+              (out / fn).write_bytes(blob)
+          for label,hashfn in [('MD5Sum',hashlib.md5),('SHA256',hashlib.sha256)]:
+              release += label+':\n'
+              for fn,blob in files.items():
+                  release += f' {hashfn(blob).hexdigest()} {len(blob)} {fn}\n'
+          (out / 'Release').write_text(release)
+          for icon in ['CydiaIcon.png','CydiaIcon@2x.png','CydiaIcon@3x.png']:
+              p = Path(icon)
+              if p.is_file() and not p.is_symlink(): shutil.copyfile(p,out / icon)
+          title = html.escape(name)
+          (out / 'index.html').write_text(f'''<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
+          <style>body{{font:17px system-ui;margin:18vh auto;padding:24px;text-align:center;color-scheme:light dark}}a{{display:inline-block;color:white;background:#007969;border-radius:14px;padding:14px 26px;text-decoration:none}}p{{overflow-wrap:anywhere}}</style>
+          <h1>{title}</h1><p>已收录 {len(packages)} 个安装包</p><a id="add">添加到 Sileo</a><p id="url"></p>
+          <script>const u=new URL('./',location.href).href;document.querySelector('#add').href='sileo://source/'+u;document.querySelector('#url').textContent=u;</script></html>''')
+          print('已生成索引，安装包数量:',len(packages))
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - name: 发布到 GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v5
